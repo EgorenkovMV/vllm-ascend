@@ -120,7 +120,9 @@ class AscendTextGatedResidual(GatedResidual):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self._textgr_enabled = bool(getattr(self.config, "hc_per_branch_norm", True))
+        # 310P has no aclnnTextGatedResidual dynamic-shape config in the packaged
+        # CANN OPP, so force the upstream Torch HyperConnection fallback path.
+        self._textgr_enabled = bool(getattr(self.config, "hc_per_branch_norm", True)) and not use_qwen4_compatibility_backend()
         # Derived FP32 norm affine kept as a plain attribute so level-2 sleep
         # skips redundant buffer backups while refill_derived preserves its
         # ACLGraph address across weight reloads.
