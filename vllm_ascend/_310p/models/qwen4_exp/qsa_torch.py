@@ -164,7 +164,7 @@ def _update_indexer(indexer, hidden, positions, raw, compressed, starts, logical
         position_rows = positions[:, None].expand(-1, 3)
     else:
         position_rows = positions.transpose(0, 1)
-    device = hidden.device
+    device = token_key.device
     for req, (first, stop) in enumerate(zip(starts[:-1], starts[1:])):
         if first == stop:
             continue
