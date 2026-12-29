@@ -28,27 +28,25 @@ def validate_qsa_config(vllm_config):
 
 
 def run_paged_qsa(self, hidden_states, positions, query, key, value, output, metadata, main_metadata, side_metadata):
-    compact = None
-    if self.is_mtp_qsa:
-        from vllm_ascend.models.qwen4_exp.qsa import _compact_qsa_indices
+    # 310P has no GBSA / LightningIndexerV2 kernels from the packaged CANN OPP,
+    # so run the eager Torch paged QSA mirror (ported from PR #26606).
+    from . import qsa_torch
 
-        spec = self.vllm_config.speculative_config
-        if spec is not None and getattr(spec.draft_model_config.hf_config, "index_share_for_mtp_iteration", False):
-            compact = _compact_qsa_indices(self, query.shape[0])
-
-    args = self.indexer, hidden_states, positions, query, key, value, main_pages(self.kv_cache), output
-    inputs = getattr(main_metadata, "qsa_310_decode_inputs", None)
-    if inputs is not None:
-        saved = compact if self.is_mtp_qsa and self.indexer.skip_topk else None
-        return prepared_paged_qsa(*args, inputs, self.impl.scale, saved=saved)
-
+    budget = int(self.vllm_config.model_config.hf_text_config.indexer_budget)
     compressed = metadata[self.indexer.compressed_key_cache.prefix]
-    variable_paged_qsa(
-        *args,
+    qsa_torch.sparse_paged_qsa(
+        self.indexer,
+        hidden_states,
+        positions,
+        query,
+        key,
+        value,
+        main_pages(self.kv_cache),
+        output,
         main_metadata,
         side_metadata,
         compressed,
         self.impl.scale,
-        compact=compact,
-        draft=self.is_mtp_qsa,
+        budget,
+        layer_key=self.indexer.prefix,
     )
