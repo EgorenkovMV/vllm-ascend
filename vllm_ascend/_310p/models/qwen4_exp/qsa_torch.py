@@ -264,7 +264,6 @@ def sparse_paged_qsa(
 ):
     """Update the raw and compressed caches, then score each causal sparse row."""
     tokens = raw.num_actual_tokens
-    hidden = _input_rows(hidden, slice(tokens))
     logical = None
     starts = None
     if (
@@ -284,7 +283,7 @@ def sparse_paged_qsa(
         logical = raw.logical_positions[:tokens].cpu().tolist()
         starts = raw.query_start_loc.cpu().tolist()
     index_query, group_cache = _update_indexer(
-        indexer, hidden[:tokens], positions[..., :tokens], raw, compressed, starts, logical
+        indexer, _input_rows(hidden, slice(tokens)), positions[..., :tokens], raw, compressed, starts, logical
     )
     cache_k, cache_v = cache
     slots = main.slot_mapping[:tokens].long()
