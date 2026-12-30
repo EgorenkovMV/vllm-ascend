@@ -108,7 +108,7 @@ def torch_decode(
     kv_width = inputs.kv_rows.shape[1]
     safe_idx = idx.clamp(min=0, max=kv_width * page_size - 1)
     page_col = (safe_idx // page_size).clamp(max=kv_width - 1)
-    kv_phys = inputs.kv_rows[:, page_col].to(torch.int64).clamp(0, cache_k.shape[0] - 1)
+    kv_phys = torch.gather(inputs.kv_rows, 1, page_col).to(torch.int64).clamp(0, cache_k.shape[0] - 1)
     kv_off = safe_idx % page_size
     keys = cache_k[kv_phys, kv_off].permute(0, 2, 1, 3).float()  # [B, KVH, W, D]
     values = cache_v[kv_phys, kv_off].permute(0, 2, 1, 3)  # [B, KVH, W, D]
