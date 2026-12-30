@@ -7,6 +7,7 @@ import torch
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 
 from . import qsa_native
+from .qsa_torch_decode import torch_decode
 from .native_decode_schedule import GROUP_SIZE
 from .qsa_cache import (
     _live_slots,
@@ -208,6 +209,9 @@ def prepared_paged_qsa(
 def _prepared_sparse_chunk(indexer, hidden, positions, query, key, value, cache, output, inputs, scale, saved):
     query_len = inputs.query_len
     pos = inputs.positions
+    tokens = pos.numel()
+    hidden = _input_rows(hidden, slice(tokens))
+    positions = positions[:tokens] if positions.ndim == 1 else positions[..., :tokens]
     if saved is not None:
         saved = _draft_selection(saved, pos, indexer.compress_ratio)
     ratio = indexer.compress_ratio
@@ -259,6 +263,6 @@ def _prepared_sparse_chunk(indexer, hidden, positions, query, key, value, cache,
     projection = index_query, token_key
     update = group_slot, group_value
     topk = indexer.token_topk // ratio
-    qsa_native.native_decode(
+    torch_decode(
         indexer, inputs, projection, position_row, raw_slot, qkv, cache, output, scale, update, topk, saved
     )

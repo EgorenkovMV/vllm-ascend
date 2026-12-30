@@ -28,8 +28,25 @@ def validate_qsa_config(vllm_config):
 
 
 def run_paged_qsa(self, hidden_states, positions, query, key, value, output, metadata, main_metadata, side_metadata):
-    # 310P has no GBSA / LightningIndexerV2 kernels from the packaged CANN OPP,
-    # so run the eager Torch paged QSA mirror (ported from PR #26606).
+    # Graph capture/replay uses the fixed-shape prepared decode rows and the
+    # graph-safe Torch QSA decode. Eager paths keep the simpler host-planned
+    # qsa_torch mirror.
+    inputs = getattr(main_metadata, "qsa_310_decode_inputs", None)
+    if inputs is not None:
+        from .qsa_sparse import prepared_paged_qsa
+
+        return prepared_paged_qsa(
+            self.indexer,
+            hidden_states,
+            positions,
+            query,
+            key,
+            value,
+            main_pages(self.kv_cache),
+            output,
+            inputs,
+            self.impl.scale,
+        )
     from . import qsa_torch
 
     budget = int(self.vllm_config.model_config.hf_text_config.indexer_budget)
