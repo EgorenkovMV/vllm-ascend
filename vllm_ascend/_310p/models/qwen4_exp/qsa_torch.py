@@ -20,7 +20,7 @@ import os
 
 import torch
 
-_SPARSE_ROWS_PER_TILE = 8
+_SPARSE_ROWS_PER_TILE = 32
 _DENSE_ROWS_PER_GATHER = 64
 
 # Diagnostics (enabled with QSA_TORCH_DEBUG=1): KV round trips through the
@@ -29,6 +29,16 @@ _DEBUG = os.environ.get("QSA_TORCH_DEBUG", "0") == "1"
 _DEBUG_PATH = "/logs/qsa_debug_%s.txt" % os.environ.get("QSA_PROBE_TAG", "x")
 _DEBUG_STATE: dict = {"lines": 0, "calls": 0, "checks": 0, "bad": 0}
 _LAST_ROWS: dict = {}  # layer key -> {logical position: (k row, v row)}
+_RANGE_CACHE: dict = {}
+
+
+def _arange(device, n: int) -> torch.Tensor:
+    key = (device, n)
+    out = _RANGE_CACHE.get(key)
+    if out is None:
+        out = torch.arange(n, device=device)
+        _RANGE_CACHE[key] = out
+    return out
 
 
 def _debug_log(line: str) -> None:
@@ -111,6 +121,25 @@ def _input_rows(hidden, span):
         assert hidden.scale is not None
         return type(hidden)(hidden.quantized[span], hidden.scale[span], hidden.output_dtype)
     return hidden[span]
+
+
+def _gather_rows(cache, pages, offsets):
+    """Gather cache rows through flat slots so the NPU uses 1-D index_select."""
+    page_size = cache.shape[1]
+    pages = pages.long()
+    offsets = offsets.long()
+    slots = pages * page_size + offsets
+    width = cache.shape[1]
+    if cache.shape[0] == 1 or cache.stride(0) == width * cache.stride(1):
+        try:
+            flat = cache.view(-1, *cache.shape[2:])
+        except RuntimeError:
+            flat = None
+        if flat is not None:
+            rows = flat.index_select(0, slots.flatten())
+            return rows.reshape(*slots.shape, *cache.shape[2:])
+    return cache[pages, offsets]
+
 
 def _page_major_index_cache(cache):
     """Expose the physical page as [pages, states, 1, dim]."""
@@ -215,7 +244,18 @@ def _select_top_groups(scores: torch.Tensor, count: int) -> torch.Tensor:
         return scores.argsort(dim=-1, descending=True)[..., :count].contiguous()
 
 
-def _selected_tokens(q, cache, table, query_pos, ratio, budget, group_count=None, dense_width=None):
+def _selected_tokens(
+    q,
+    cache,
+    table,
+    query_pos,
+    ratio,
+    budget,
+    group_count=None,
+    dense_width=None,
+    group_keys=None,
+    group_ids=None,
+):
     visible = (query_pos + 1) // ratio
     if group_count is None:
         group_count = int(visible[-1].item())
@@ -227,23 +267,38 @@ def _selected_tokens(q, cache, table, query_pos, ratio, budget, group_count=None
             dense_width = int(query_pos[-1].item()) + 1
         columns = torch.arange(dense_width, device=q.device)
         return columns.expand(q.shape[0], -1), columns[None, :] <= query_pos[:, None]
-    groups = torch.arange(group_count, device=q.device)
-    page_size = cache.shape[1]
-    physical = table[groups // page_size].long()
-    keys = cache[physical, groups % page_size, 0]
+    if group_keys is None:
+        groups = torch.arange(group_count, device=q.device)
+        page_size = cache.shape[1]
+        physical = table[groups // page_size].long()
+        keys = _gather_rows(cache, physical, groups % page_size)[:, 0]
+    else:
+        groups = group_ids[:group_count]
+        keys = group_keys[:group_count]
     scaled_query = q.reshape(-1, q.shape[-1]) * (1 / math.sqrt(q.shape[-1]))
     scores = (scaled_query @ keys.transpose(0, 1)).float()
     scores = scores.reshape(q.shape[0], q.shape[1], group_count).relu_().sum(dim=1)
     scores.masked_fill_(groups[None, :] >= visible[:, None], float("-inf"))
     count = budget // ratio
     best = _select_top_groups(scores, count)
-    complete = best[..., None] * ratio + torch.arange(ratio, device=q.device)
-    complete = complete.flatten(1)
-    tail = visible[:, None] * ratio + torch.arange(ratio - 1, device=q.device)
-    tokens = torch.cat((complete, tail), dim=1)
-    valid_complete = (best < visible[:, None]).repeat_interleave(ratio, dim=1)
-    valid_tail = tail <= query_pos[:, None]
-    return tokens, torch.cat((valid_complete, valid_tail), dim=1)
+    rows_n = best.shape[0]
+    complete_width = count * ratio
+    width = complete_width + ratio - 1
+    tail = visible[:, None] * ratio + _arange(q.device, ratio - 1)
+    tokens = torch.empty((rows_n, width), dtype=best.dtype, device=q.device)
+    complete = best.unsqueeze(-1) * ratio + _arange(q.device, ratio)
+    tokens[:, :complete_width].copy_(complete.reshape(rows_n, complete_width))
+    tokens[:, complete_width:].copy_(tail)
+    valid = torch.empty((rows_n, width), dtype=torch.bool, device=q.device)
+    valid_complete = (
+        (best < visible[:, None])
+        .unsqueeze(-1)
+        .expand(rows_n, count, ratio)
+        .reshape(rows_n, complete_width)
+    )
+    valid[:, :complete_width].copy_(valid_complete)
+    valid[:, complete_width:].copy_(tail <= query_pos[:, None])
+    return tokens, valid
 
 
 def sparse_paged_qsa(
@@ -306,7 +361,18 @@ def sparse_paged_qsa(
             _dense_request(query, output, cache_k, cache_v, table, page_size,
                            logical, first, last_dense, scale,
                            device_positions=raw.logical_positions)
-        for start in range(last_dense, stop, _SPARSE_ROWS_PER_TILE):
+        tile_starts = list(range(last_dense, stop, _SPARSE_ROWS_PER_TILE))
+        groups_all = group_keys_all = None
+        if tile_starts:
+            max_group_count = (logical[tile_starts[-1]] // ratio) + 1
+            if max_group_count > budget // ratio:
+                group_page_size = group_cache.shape[1]
+                groups_all = torch.arange(max_group_count, device=query.device)
+                physical_all = compressed.block_table[req][groups_all // group_page_size].long()
+                group_keys_all = _gather_rows(
+                    group_cache, physical_all, groups_all % group_page_size
+                )[:, 0]
+        for start in tile_starts:
             end = min(start + _SPARSE_ROWS_PER_TILE, stop)
             query_positions = raw.logical_positions[start:end].long()
             # group_count/dense_width from the host-side logical list: the
@@ -327,14 +393,18 @@ def sparse_paged_qsa(
                 budget,
                 group_count=None if use_dense else group_count_req,
                 dense_width=(first_pos + 1) if use_dense else None,
+                group_keys=None if (use_dense or group_keys_all is None) else group_keys_all,
+                group_ids=None if (use_dense or groups_all is None) else groups_all,
             )
             safe = torch.minimum(indices, query_positions[:, None])
             pages = table[safe // page_size].long()
             offsets = safe % page_size
             q_rows, width = safe.shape
             cache_shape = (q_rows, width, cache_k.shape[2], cache_k.shape[3])
-            keys = cache_k[pages.flatten(), offsets.flatten()].reshape(cache_shape).transpose(1, 2)
-            values = cache_v[pages.flatten(), offsets.flatten()].reshape(cache_shape).transpose(1, 2)
+            keys = _gather_rows(cache_k, pages.flatten(), offsets.flatten())
+            keys = keys.reshape(cache_shape).transpose(1, 2)
+            values = _gather_rows(cache_v, pages.flatten(), offsets.flatten())
+            values = values.reshape(cache_shape).transpose(1, 2)
             rows, kv_heads, width, dim = keys.shape
             q = query[start:end].reshape(rows * kv_heads, -1, dim)
             logits = torch.bmm(q * scale, keys.reshape(-1, width, dim).transpose(1, 2)).float()
@@ -414,9 +484,9 @@ def _dense_request(
             if position < 0:
                 continue
             indices = torch.arange(position + 1, device=query.device)
-            keys = key_cache[table[indices // page_size].long(), indices % page_size]
+            keys = _gather_rows(key_cache, table[indices // page_size].long(), indices % page_size)
             keys = keys.repeat_interleave(repeats, dim=1).transpose(0, 1)
-            values = value_cache[table[indices // page_size].long(), indices % page_size]
+            values = _gather_rows(value_cache, table[indices // page_size].long(), indices % page_size)
             values = values.repeat_interleave(repeats, dim=1).transpose(0, 1)
             q = query[row].unsqueeze(1)
             scores = torch.bmm(q * scale, keys.transpose(1, 2)).float()
@@ -432,8 +502,8 @@ def _dense_request(
         columns = torch.arange(width, device=query.device)
         pages = table[columns // page_size].long()
         offsets = columns % page_size
-        keys = key_cache[pages, offsets].transpose(0, 1)
-        values = value_cache[pages, offsets].transpose(0, 1)
+        keys = _gather_rows(key_cache, pages, offsets).transpose(0, 1)
+        values = _gather_rows(value_cache, pages, offsets).transpose(0, 1)
         if device_positions is not None:
             # Capture-safe: build the per-row mask from the on-device logical
             # positions instead of uploading a host list (H2D + sync).
